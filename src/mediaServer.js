@@ -102,6 +102,8 @@ class MediaServer {
 
   _handle(req, res) {
     const url = new URL(req.url, 'http://localhost');
+    const from = (req.socket && req.socket.remoteAddress) || '?';
+    this.log(`媒体服务收到 ${req.method} ${url.pathname}（${from}${req.headers.range ? `，Range ${req.headers.range}` : ''}）`);
     const px = /^\/proxy\/([a-z0-9_-]+)\/(.+)$/i.exec(url.pathname);
     if (px) {
       this._proxy(req, res, px[1], decodeURIComponent(px[2]));
@@ -193,6 +195,7 @@ class MediaServer {
         source = { url: picked.url, br: picked.br || 0, at: Date.now() };
         this.resolved.set(key, source);
       } catch (err) {
+        this.log(`代理 ${provider}/${id} 取流失败：${err.message}`);
         res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
         res.end(`Resolve Failed: ${err.message}`);
         return;
@@ -215,6 +218,7 @@ class MediaServer {
       headers,
     }, (r) => {
       if (r.statusCode >= 400) {
+        this.log(`代理上游 ${target.hostname} 返回 ${r.statusCode}，已失效该直链`);
         this.resolved.delete(key);
         r.resume();
         res.writeHead(r.statusCode, { 'Content-Type': 'text/plain; charset=utf-8' });

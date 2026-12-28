@@ -129,6 +129,7 @@ src/updater.js         GitHub Releases 版本比较 / 资源挑选 / 安装包�
 src/store.js           本机配置读写
 renderer/              界面（侧边导航四视图 + 关于弹窗）
 scripts/selfcheck.js   离线自检
+scripts/probe-login.js 登录诊断探针：命令行跑完整扫码链路，逐步打印原始响应定位鉴权问题
 scripts/e2e.js         端到端测试
 scripts/fakeCloud.js   模拟小米云端 / 音乐平台 / GitHub API
 scripts/make-icon.js   应用图标生成
@@ -187,9 +188,20 @@ scripts/make-icon.js   应用图标生成
 </details>
 
 <details>
-<summary><b>登录态失效了</b></summary>
+<summary><b>登录态失效了 / 扫码后提示登录态已失效</b></summary>
 
-重新扫码即可。小米 passToken 长期有效，一般很少遇到。
+先退出账号重新扫码。错误提示里现在会带上小米返回的 <code>code</code> 和 <code>description</code>，例如 <code>code=70016：登录验证失败</code>，可据此判断是票据过期还是风控拦截。
+
+仍复现时，用诊断探针跑一遍完整链路（不依赖图形界面）：
+
+```bash
+node scripts/probe-login.js            # 扫码登录：拿二维码 → 等确认 → 换 serviceToken → 拉设备列表
+node scripts/probe-login.js --resume   # 用本机已存登录态做恢复校验，不拉新二维码
+```
+
+探针会逐步打印每个请求的原始响应、状态码和 Set-Cookie，把整段输出贴出来即可定位是换票被拒、缺 passToken 还是设备列表鉴权失败。
+
+打包后的应用也会把登录链路写到日志文件：Windows 上路径为 <code>%APPDATA%\xiaomi-speaker-controller\cloud-login.log</code>，里面记录了扫码响应字段、serviceLogin 的 code/description、设备列表请求状态码和响应摘要，复现后把这个文件贴出来即可。
 </details>
 
 ## ⭐ Star History

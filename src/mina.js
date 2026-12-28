@@ -108,6 +108,12 @@ function parseResp(text) {
   }
 }
 
+function mask(v) {
+  if (v === undefined || v === null || v === '') return '(空)';
+  const s = String(v);
+  return `${s.slice(0, 6)}…(长度 ${s.length})`;
+}
+
 class MiAccount {
   constructor({ token = {}, transport = defaultTransport, accountBase = ACCOUNT_BASE, onLog } = {}) {
     this.token = token || {};
@@ -130,13 +136,20 @@ class MiAccount {
 
   async _serviceLogin(uri) {
     const url = `${this.accountBase}/pass/${uri}`;
-    const cookies = { sdkVersion: '3.9', deviceId: this.token.deviceId };
+    const cookies = {
+      sdkVersion: '3.9',
+      deviceId: this.token.deviceId,
+      cUserId: this.token.cUserId,
+      uLocale: 'zh_CN',
+    };
     if (this.token.passToken && this.token.userId) {
       cookies.userId = this.token.userId;
       cookies.passToken = this.token.passToken;
     }
     const r = await this._http(url, { headers: { 'User-Agent': UA_LOGIN, Referer: `${this.accountBase}/` }, cookies });
-    return parseResp(r.body);
+    const resp = parseResp(r.body);
+    this.log(`serviceLogin ${uri} → code=${resp.code} ${resp.description || resp.message || ''}｜凭证 userId=${this.token.userId ? '有' : '无'} passToken=${this.token.passToken ? '有' : '无'}`);
+    return resp;
   }
 
   async login(sid = 'micoapi') {
@@ -144,7 +157,8 @@ class MiAccount {
     const resp = await this._serviceLogin(`serviceLogin?sid=${sid}&_json=true`);
     this.log(`校验登录态 → code=${resp.code}`);
     if (Number(resp.code) !== 0) {
-      throw new Error('登录态已失效，请重新扫码登录');
+      const desc = resp.description || resp.message || '';
+      throw new Error(`登录态已失效（code=${resp.code}${desc ? `：${desc}` : ''}），请重新扫码登录`);
     }
     return this._finishLogin(sid, resp);
   }
@@ -226,11 +240,14 @@ class MiAccount {
       sdkVersion: '3.9',
     };
 
+    // 先走原有 clientSign 签名路径；若服务端校验 ticket 即可，再用 location 票据直取兜底。
     const variants = [
       { label: 'clientSign', url: stsUrl, cookies: {}, ua: UA_LOGIN, follow: 0 },
       { label: 'clientSign+cookie', url: stsUrl, cookies: loginCookies, ua: UA_LOGIN, follow: 0 },
       { label: 'clientSign+跳转', url: stsUrl, cookies: loginCookies, ua: UA_LOGIN, follow: 5 },
       { label: 'clientSign+MiHomeUA', url: stsUrl, cookies: loginCookies, ua: UA_MINA, follow: 0 },
+      { label: 'sts 票据直取', url: location, cookies: {}, ua: UA_LOGIN, follow: 5 },
+      { label: 'sts 票据直取+cookie', url: location, cookies: loginCookies, ua: UA_LOGIN, follow: 5 },
     ];
 
     const trail = [];
@@ -271,16 +288,21 @@ class MiAccount {
       });
     }
 
-    if (resp.userId) this.token.userId = this.token.userId || resp.userId;
-    if (resp.passToken) this.token.passToken = this.token.passToken || resp.passToken;
+    // 本次扫码返回的账号字段直接覆盖旧值，避免残留上一个账号的 userId / passToken
+    if (resp.userId != null) this.token.userId = resp.userId;
+    if (resp.passToken != null) this.token.passToken = resp.passToken;
+    if (resp.cUserId != null) this.token.cUserId = resp.cUserId;
+    this.log(`扫码响应字段：userId=${mask(resp.userId)} passToken=${mask(resp.passToken)} cUserId=${mask(resp.cUserId)} ssecurity=${mask(resp.ssecurity)} nonce=${mask(resp.nonce)} location=${resp.location ? '有' : '无'}`);
 
     try {
       const full = await this._serviceLogin(`serviceLogin?sid=${sid}&_json=true`);
       if (Number(full.code) === 0) {
-        if (full.userId) this.token.userId = full.userId;
-        if (full.passToken) this.token.passToken = full.passToken;
-        if (full.cUserId) this.token.cUserId = full.cUserId;
+        if (full.userId != null) this.token.userId = full.userId;
+        if (full.passToken != null) this.token.passToken = full.passToken;
+        if (full.cUserId != null) this.token.cUserId = full.cUserId;
         add('会话复取凭据', full);
+      } else {
+        this.log(`复取凭据 code=${full.code}（${full.description || full.message || ''}），不影响换票`);
       }
     } catch (err) {
       this.log(`复取凭据失败（不影响换票）：${err.message}`);
@@ -307,9 +329,15 @@ class MiAccount {
   async request(sid, url, data = null, headers = {}, allowRelogin = true) {
     if (!this.token[sid]) await this.login(sid);
     const cookies = { userId: this.token.userId, serviceToken: this.token[sid].serviceToken };
+    this.log(`MiNA 请求 ${url}｜userId=${this.token.userId ? '有' : '无'} serviceToken=${this.token[sid].serviceToken ? '有' : '无'}`);
     const r = await this._http(url, { method: data ? 'POST' : 'GET', headers, form: data, cookies, follow: 0 });
+    const bodyPreview = String(r.body || '').replace(/\s+/g, ' ').slice(0, 200);
+    this.log(`MiNA 响应 HTTP ${r.status}｜${bodyPreview}`);
     if (r.status === 401) {
       if (!allowRelogin) throw new Error('接口鉴权失败（401）');
+      if (!this.token.passToken) {
+        throw new Error('扫码登录未拿到账号凭证（passToken），serviceToken 已被拒（401），请重新扫码登录');
+      }
       this.log('接口返回 401，正在重新登录…');
       delete this.token[sid];
       await this.login(sid);
@@ -319,6 +347,10 @@ class MiAccount {
     const resp = parseResp(r.body);
     if (Number(resp.code) === 0) return resp;
     if (allowRelogin && /auth/i.test(resp.message || '')) {
+      if (!this.token.passToken) {
+        throw new Error('登录会话缺少账号凭证（passToken），接口鉴权失败，请重新扫码登录');
+      }
+      this.log(`接口鉴权失败 code=${resp.code}，正在重新登录…`);
       delete this.token[sid];
       await this.login(sid);
       return this.request(sid, url, data, headers, false);
@@ -377,7 +409,9 @@ class MinaService {
   }
 
   async ubus(deviceId, method, p, message) {
-    return this._mina('/remote/ubus', { deviceId, message: JSON.stringify(message), method, path: p });
+    const msgText = JSON.stringify(message || {});
+    this.log(`ubus 下发 ${method}/${p}｜deviceId=${deviceId}｜message=${msgText.slice(0, 200)}`);
+    return this._mina('/remote/ubus', { deviceId, message: msgText, method, path: p });
   }
 
   async _ok(deviceId, method, p, message) {

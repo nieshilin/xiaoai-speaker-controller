@@ -107,20 +107,57 @@ function loginPartition(provider) {
   return `persist:music-login-${provider}`;
 }
 
+let logFile = null;
+function ensureLogFile() {
+  if (logFile !== undefined) return logFile;
+  try {
+    logFile = path.join(app.getPath('userData'), 'cloud-login.log');
+  } catch (_) {
+    logFile = null;
+  }
+  return logFile;
+}
+
 function log(msg) {
   const line = `[${new Date().toLocaleTimeString('zh-CN', { hour12: false })}] ${msg}`;
   console.log(line);
+  try {
+    const f = ensureLogFile();
+    if (f) {
+      let size = 0;
+      try { size = fs.statSync(f).size; } catch (_) { /* 新文件 */ }
+      if (size > 200 * 1024) {
+        const buf = fs.readFileSync(f);
+        fs.writeFileSync(f, buf.subarray(buf.length / 2));
+      }
+      fs.appendFileSync(f, line + '\n');
+    }
+  } catch (_) { /* 日志写盘失败不影响主流程 */ }
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('log', line);
+}
+
+/** 虚拟/隧道网卡：音箱在真实局域网内访问不到这些地址，排在候选之外 */
+const VIRTUAL_IFACE = /wsl|docker|vethernet|hyper[- ]?v|vmware|virtualbox|vbox|veth|tailscale|zerotier|hamachi|radmin|openvpn|tap-|tun[0-9]|bluetooth|loopback|pseudo/i;
+
+function netRank(ip) {
+  if (/^192\.168\./.test(ip)) return 0;
+  if (/^10\./.test(ip)) return 1;
+  if (/^172\.(1[6-9]|2[0-9]|3[01])\./.test(ip)) return 2;
+  return 3;
 }
 
 function lanInterfaces() {
   const out = [];
   const ifaces = os.networkInterfaces();
   for (const name of Object.keys(ifaces)) {
+    const virtual = VIRTUAL_IFACE.test(name);
     for (const net of ifaces[name] || []) {
-      if (net.family === 'IPv4' && !net.internal) out.push({ name, address: net.address, netmask: net.netmask });
+      if (net.family !== 'IPv4' || net.internal) continue;
+      out.push({ name, address: net.address, netmask: net.netmask, virtual });
     }
   }
+  // 真实网卡优先，同组内按常见局域网网段排序；虚拟网卡排最后
+  out.sort((a, b) => (a.virtual - b.virtual) || netRank(a.address) - netRank(b.address));
   return out;
 }
 
@@ -128,7 +165,9 @@ function pickHost() {
   const override = store && store.get('mediaHost');
   if (override) return override;
   const ifaces = lanInterfaces();
-  return ifaces.length ? ifaces[0].address : '127.0.0.1';
+  const real = ifaces.filter((n) => !n.virtual);
+  const picked = real.length ? real[0] : ifaces[0];
+  return picked ? picked.address : '127.0.0.1';
 }
 
 function updateRepo() {
@@ -173,6 +212,8 @@ function appInfo() {
     autoCheck: store ? store.get('autoCheckUpdate', true) !== false : true,
     mediaPort: (media && media.port) || 0,
     mediaHost: media && media.port ? pickHost() : '',
+    mediaHostOverride: store ? store.get('mediaHost', '') : '',
+    hosts: lanInterfaces(),
     license: pkg.license || '',
     copyright: `© ${new Date().getFullYear()} nieshilin`,
   };
@@ -1011,13 +1052,16 @@ function registerIpc() {
   ipcMain.handle('cloud:qrWait', async () => {
     const account = cloud.qrAccount;
     if (!account) throw new Error('请先生成登录二维码');
-    await account.qrWait({
-      onQr: (image) => {
-        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('cloud:qr', { image });
-      },
-    });
-    cloud.qrAccount = null;
-    return { devices: await finishCloudLogin(account), userId: account.token.userId };
+    try {
+      await account.qrWait({
+        onQr: (image) => {
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('cloud:qr', { image });
+        },
+      });
+      return { devices: await finishCloudLogin(account), userId: account.token.userId };
+    } finally {
+      cloud.qrAccount = null;
+    }
   });
 
   ipcMain.handle('cloud:logout', async () => {
@@ -1351,7 +1395,7 @@ function registerIpc() {
   ipcMain.handle('media:status', async () => {
     await media.start();
     const host = pickHost();
-    return { port: media.port, host, url: `http://${host}:${media.port}/` };
+    return { port: media.port, host, url: `http://${host}:${media.port}/`, hosts: lanInterfaces() };
   });
 
   ipcMain.handle('media:playLocal', async (_e, { id, name } = {}) => {

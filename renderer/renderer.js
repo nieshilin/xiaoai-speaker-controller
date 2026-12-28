@@ -1365,6 +1365,32 @@
     $('#infoMedia').textContent = info.mediaPort
       ? `http://${info.mediaHost || '127.0.0.1'}:${info.mediaPort}/`
       : '未启动';
+    const hostSel = $('#mediaHostSelect');
+    if (hostSel) {
+      hostSel.innerHTML = '';
+      const auto = info.mediaHost || '127.0.0.1';
+      const opt0 = document.createElement('option');
+      opt0.value = '';
+      opt0.textContent = `自动选择（当前 ${auto}）`;
+      hostSel.appendChild(opt0);
+      for (const h of info.hosts || []) {
+        const opt = document.createElement('option');
+        opt.value = h.address;
+        opt.textContent = `${h.address}（${h.name}${h.virtual ? ' · 虚拟网卡' : ''}）`;
+        hostSel.appendChild(opt);
+      }
+      hostSel.value = info.mediaHostOverride || '';
+      hostSel.onchange = async () => {
+        const v = hostSel.value;
+        await api.setConfig({ mediaHost: v });
+        addLog(v ? `已指定媒体服务网卡：${v}` : '已恢复自动选择媒体服务网卡');
+        const ms = await api.mediaStatus();
+        if (ms) {
+          $('#mediaTag').textContent = `媒体服务 ${ms.host}:${ms.port}`;
+          $('#infoMedia').textContent = `http://${ms.host}:${ms.port}/`;
+        }
+      };
+    }
     $('#infoRepo').textContent = info.repo;
     $('#infoUserData').textContent = info.userData;
     $('#infoUserData').title = info.userData;
